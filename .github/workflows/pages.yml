@@ -1,4 +1,4 @@
-name: Deploy Christmas Again
+name: Deploy Ghost Shift
 on:
   push:
     branches: [main]

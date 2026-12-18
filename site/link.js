@@ -1,7 +1,7 @@
 // One local WebRTC data channel per guest. Signaling stays on the two screens.
 let stream,pending
 function lobby(){
- panel('<h2>Wi-Fi party</h2><p>Connect to the same Wi-Fi. One host invites each guest in turn. Exchange two QR codes per guest.</p><small>Use a trusted network that allows devices to talk to each other. Keep the game open.</small>'+btn('Host a party','createRoom(true)','primary')+btn('Join a party','createRoom(false)'))
+ panel('<h2>Wi-Fi party</h2><p>Connect to the same Wi-Fi. Each player faces the previous player’s ghost. One host invites guests in turn. Exchange two QR codes per guest.</p><small>Use a trusted network that allows devices to talk to each other. Keep the game open.</small>'+btn('Host a party','createRoom(true)','primary')+btn('Join a party','createRoom(false)'))
 }
 function stopCamera(){stream?.getTracks().forEach(t=>t.stop());stream=null}
 function discard(){stopCamera();let pc=pending;pending=null;pc?.close()}
@@ -36,7 +36,7 @@ async function pair(host){
  try{
  let pc=pending=new RTCPeerConnection({iceServers:[]})
  if(host){
- bind(pc,pc.createDataChannel('merry'))
+ bind(pc,pc.createDataChannel("ghost3"))
  let code=await local(pc,await pc.createOffer())
  if(pc===pending)displayCode(code,true)
  }else{
@@ -94,46 +94,67 @@ function bind(pc,c){
  const opened=()=>{
  if(pc!==pending||party!==session)return
  pending=null;stopCamera();party.peers.push(c)
- if(party.host){c.playerId=party.next++;c.send(JSON.stringify({id:c.playerId}));room()}
+ if(party.host){
+ c.playerId=party.next++
+ c.send(JSON.stringify({id:c.playerId}));room()
+ }
  }
  c.onopen=opened;if(c.readyState==='open')opened()
  c.onmessage=e=>{
- if(party!==session)return
+ if(party!==session||typeof e.data!=='string'||e.data.length>12000)return
  let m;try{m=JSON.parse(e.data)}catch{return}
  if(!m)return
- if(m.feathers&&m.round===party.round&&game===2&&party.round){flurry(players[0]);if(party.host)for(let guest of party.peers)if(guest!==c&&guest.readyState==="open")guest.send(JSON.stringify({feathers:true,round:party.round}));return}
- if(party.host){
- if(m.round===party.round&&Number.isInteger(m.score)&&m.score>=0&&m.score<=200&&party.scores){party.scores[c.playerId]=m.score;finishParty()}
- }else if(Number.isInteger(m.id)){party.id=m.id;room()}
- else if([0,1,2,3,4].includes(m.game)&&Number.isInteger(m.round)){
- game=m.game;party.round=m.round;setup(m.round)
- }else if(Array.isArray(m.results)&&m.round===party.round){active=false;cancelAnimationFrame(frame);results(m.results)}
+ if(party.host){receive(c.playerId,m);return}
+ if(Number.isInteger(m.id)&&!party.id){party.id=m.id;room();return}
+ if(m.begin&&Number.isInteger(m.round)&&Number.isInteger(m.game)&&games[m.game]){
+ seed=party.round=m.round;game=m.game;party.playing=true;setup(0);return
+ }
+ if(m.round!==party.round||!party.playing)return
+ if(m.go===phase&&!active&&players[0].ready)countdown()
+ if(m.swap&&phase===0&&valid(game,m.swap)&&Number.isInteger(m.from)){party.from=m.from;setup(1,[m.swap])}
+ if(Array.isArray(m.scores)&&m.scores.every(a=>Array.isArray(a)&&a.length===2&&a.every(Number.isInteger)))ranking(m.scores)
  }
  c.onclose=()=>{
  if(session!==party||!party.peers.includes(c))return
- if(!party.host){cancelAnimationFrame(frame);leave();fail('The host disconnected.');return}
  party.peers=party.peers.filter(x=>x!==c)
- if(party.scores)finishParty();else if(!pending)room()
+ if(!party.host||party.playing){cancelAnimationFrame(frame);active=false;leave();fail('A ghost disconnected. Rejoin to start a new party.');return}
+ if(!pending)room()
  }
  pc.onconnectionstatechange=()=>{if(pc.connectionState==='failed')c.onclose()}
 }
-function broadcast(data){for(let c of party.peers)if(c.readyState==='open')c.send(JSON.stringify(data))}
-function sendGame(){
+function send(c,data){if(c.readyState==='open')c.send(JSON.stringify({...data,round:party.round}))}
+function all(data){for(let c of party.peers)send(c,data)}
+function startParty(){
  if(!party.peers.length)return room()
- let round=party.round=1+Math.floor(Math.random()*10000000)
- party.scores={};broadcast({game,round});setup(round)
- setTimeout(()=>{if(party?.round===round&&party.scores)finishParty(true)},31000)
+ Object.assign(party,{round:seed,playing:true,replies:new Map(),running:false})
+ all({begin:true,game});setup(0)
 }
-function submit(score){
- panel('<h2>'+score+' points</h2>Waiting for the others…','home()')
- if(party.host){party.scores[1]=score;finishParty()}
- else party.peers[0].send(JSON.stringify({round:party.round,score}))
+function report(data){
+ if(party.host)receive(1,{...data,round:party.round,phase})
+ else send(party.peers[0],{...data,phase})
 }
-function finishParty(force=false){
- if(!party.scores||party.scores[1]===undefined||(!force&&party.peers.some(c=>party.scores[c.playerId]===undefined)))return
- let list=Object.entries(party.scores).map(([k,v])=>[+k,v]).sort((a,b)=>b[1]-a[1])
- party.scores=null;broadcast({round:party.round,results:list});results(list)
+function receive(id,m){
+ if(!party.playing||m.round!==party.round||m.phase!==phase||party.replies.has(id))return
+ if(!party.running&&!m.ready)return
+ if(party.running&&(!Number.isInteger(m.score)||m.score<0||m.score>200||(!phase&&!valid(game,m.tape))))return
+ let replies=party.replies
+ replies.set(id,m)
+ if(replies.size<party.peers.length+1)return
+ party.replies=new Map()
+ if(!party.running){
+ party.running=true;all({go:phase});countdown();return
+ }
+ party.running=false
+ let ids=[1,...party.peers.map(c=>c.playerId)]
+ if(!phase){
+ for(let [i,c] of party.peers.entries())send(c,{from:ids[i],swap:replies.get(ids[i]).tape})
+ party.from=ids.at(-1);setup(1,[replies.get(party.from).tape])
+ }else{
+ let scores=ids.map(i=>[i,replies.get(i).score]).sort((a,b)=>b[1]-a[1])
+ all({scores});ranking(scores)
+ }
 }
-function results(list){
- panel('<h2>Party scores</h2>'+list.filter(a=>Array.isArray(a)&&a.every(Number.isInteger)).map(([i,n])=>'<p>Player '+Number(i)+(party.id===i?' (you)':'')+' · '+Number(n)+' pts</p>').join('')+(party.host?btn('Play again','sendGame()','primary'):'<small>Waiting for the host…</small>'),'room()')
+function ranking(scores){
+ remember();party.playing=false
+ panel('<h2>Final scores</h2>'+scores.map(([id,n])=>'<p>P'+id+(id===party.id?' (you)':'')+' · '+n+' points</p>').join('')+(party.host?btn('Another game','choose(2)','primary'):'<small>Waiting for the host…</small>'),'room()')
 }
